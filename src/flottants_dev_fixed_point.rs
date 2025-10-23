@@ -17,15 +17,20 @@ pub fn main() {
     let f2 = reel_au_fhefloat(3.5, &pks);  
 
     let now = Instant::now();
-    let fsum = div_flottants(&f1, &f2, &pks, &cks);
+    let fsum = add_flottants(&f1, &f2, &pks);
     let elapsed = now.elapsed();
     println!("Opération homomorphique effectuée en: {:.2?}", elapsed);
+    
+    // A commenter pour ignorer les calculs intermédiaires
+    let _fdiff = sub_flottants(&f1, &f2, &pks);
+    let _fmult = mult_flottants(&f1, &f2, &pks);
+    let _fdiv = div_flottants(&f1, &f2, &pks);
     
     let f1_decrypted = fhefloat_au_reel(&f1, &cks);
     let f2_decrypted = fhefloat_au_reel(&f2, &cks);
     let fsum_decrypted = fhefloat_au_reel(&fsum, &cks);
 
-    println!("{f1_decrypted} / {f2_decrypted} = {fsum_decrypted}");
+    println!("{f1_decrypted} + {f2_decrypted} = {fsum_decrypted}");
 }
 
 fn add_flottants(f1: &FheFloat, f2: &FheFloat, pks: &PublicKey) -> FheFloat {
@@ -217,179 +222,129 @@ fn mult_flottants(f1: &FheFloat, f2: &FheFloat, pks: &PublicKey) -> FheFloat {
     FheFloat { signe, mantisse }
 }
 
-fn div_flottants(f1: &FheFloat, f2: &FheFloat, pks: &PublicKey, cks: &ClientKey) -> FheFloat {
-    // ---------- small helpers ----------
-    #[inline]
-    fn zero(pks: &PublicKey) -> FheBool { FheBool::encrypt(false, pks) }
-    #[inline]
-    fn one(pks: &PublicKey) -> FheBool { FheBool::encrypt(true, pks) }
-    #[inline]
-    fn not(x: &FheBool, pks: &PublicKey) -> FheBool { x ^ &one(pks) } // logical NOT via XOR with 1
+fn div_flottants(f1: &FheFloat, f2: &FheFloat, pks: &PublicKey) -> FheFloat {
+    // ---- helpers (ONLY XOR/AND/OR on FheBool) --------------------------------
+    #[inline] fn z(p: &PublicKey) -> FheBool { FheBool::encrypt(false, p) }
+    #[inline] fn o(p: &PublicKey) -> FheBool { FheBool::encrypt(true,  p) }
 
-    // Convert MSB-first [0..62] -> little-endian Vec (bit 0 = LSB)
-    fn to_le(bits_msb: &[FheBool; 63]) -> Vec<FheBool> {
-        (0..63).map(|i| bits_msb[62 - i].clone()).collect()
+    // Convert MSB-first [0..62] to little-endian Vec (bit 0 = LSB).
+    fn msb_to_le(a: &[FheBool; 63]) -> Vec<FheBool> {
+        (0..63).map(|i| a[62 - i].clone()).collect()
     }
-    // Convert little-endian Vec (len=63) -> MSB-first array
-    fn from_le_63(le: &[FheBool], pks: &PublicKey) -> [FheBool; 63] {
-        use array_init::array_init;
-        let mut out = array_init(|_| zero(pks));
-        for i in 0..63 {
-            out[62 - i] = le[i].clone();
-        }
-        out
+    // Shift-left by 1 in little-endian and inject a bit at LSB.
+    fn shl1_inject(rem: &mut [FheBool], in_bit: &FheBool) {
+        for i in (1..rem.len()).rev() { rem[i] = rem[i - 1].clone(); }
+        rem[0] = in_bit.clone();
     }
-
-    // Compare unsigned a >= b (both little-endian same length)
-    fn ge_le(a: &[FheBool], b: &[FheBool], pks: &PublicKey) -> FheBool {
-        let mut gt = zero(pks);
-        let mut lt = zero(pks);
-        let mut eq = one(pks);
-        for i in (0..a.len()).rev() {
-            let ai = &a[i];
-            let bi = &b[i];
-            let xi = ai ^ bi;                 // 1 if bits differ
-            let nxi = not(&xi, pks);          // 1 if equal at this bit
-            let ai_and_nbi = ai & &not(bi, pks);
-            let n_ai_and_bi = &not(ai, pks) & bi;
-            let gt_here = &eq & &ai_and_nbi;
-            let lt_here = &eq & &n_ai_and_bi;
-            gt = &gt ^ (&gt & &not(&gt_here, pks)) ^ gt_here; // gt |= gt_here
-            lt = &lt ^ (&lt & &not(&lt_here, pks)) ^ lt_here; // lt |= lt_here
-            eq = &eq & &nxi;                 // keep equal prefix flag
-        }
-        // a >= b  <=>  not(lt)
-        not(&lt, pks)
-    }
-
-    // Subtract: a - b (little-endian, same length). Returns (diff, borrow_out) but we drop borrow.
-    fn sub_le_same_len(a: &[FheBool], b: &[FheBool], pks: &PublicKey) -> (Vec<FheBool>, FheBool) {
+    // Ripple subtract: a - b (LE, same len). Returns (diff, borrow_out).
+    fn sub_le(a: &[FheBool], b: &[FheBool], p: &PublicKey) -> (Vec<FheBool>, FheBool) {
         let n = a.len();
-        let mut out = vec![zero(pks); n];
-        let mut borrow = zero(pks);
+        let mut out = vec![FheBool::encrypt(false, p); n];
+        let mut borrow = z(p);
         for i in 0..n {
-            // diff = a ^ b ^ borrow
+            // d = a ^ b ^ borrow
             let d = (&a[i] ^ &b[i]) ^ &borrow;
-            // borrow_out = (!a & b) | ((!a | b) & borrow)
-            let na = not(&a[i], pks);
+            // borrow' = (!a & b) | ((!a | b) & borrow)
+            let na = a[i].clone() ^ &o(p);        // !a
             let t1 = &na & &b[i];
             let t2 = (&na | &b[i]) & &borrow;
-            let bo = t1 | t2;
+            borrow = t1 | t2;
             out[i] = d;
-            borrow = bo;
         }
         (out, borrow)
     }
-
-    // Shift-left remainder by 1, inject incoming bit at LSB (little-endian)
-    fn shl1_inject(rem: &mut [FheBool], in_bit: &FheBool) {
-        for i in (1..rem.len()).rev() {
-            rem[i] = rem[i-1].clone();
-        }
-        rem[0] = in_bit.clone();
+    // a >= b (LE, same len) via subtract-borrow
+    fn ge_le(a: &[FheBool], b: &[FheBool], p: &PublicKey) -> FheBool {
+        let (_d, borrow) = sub_le(a, b, p);
+        borrow ^ &o(p) // !borrow
     }
-
-    // OR-reduce all bits to detect zero (little-endian)
-    fn is_zero(bits: &[FheBool], pks: &PublicKey) -> FheBool {
-        let mut acc = zero(pks);
-        for b in bits {
-            acc = acc | b;
-        }
-        not(&acc, pks) // zero if no 1s
+    // Bitwise mux: sel? y : x   implemented as x ⊕ (sel & (x ⊕ y))
+    #[inline]
+    fn mux(x: &FheBool, y: &FheBool, sel: &FheBool) -> FheBool {
+        x ^ &((&(x ^ y)) & sel)
     }
-    // ---------- end helpers ----------
+    // OR-reduce == nonzero; return 1 if vector is zero
+    fn is_zero(bits: &[FheBool], p: &PublicKey) -> FheBool {
+        let mut acc = z(p);
+        for b in bits { acc = acc | b; }
+        acc ^ &o(p) // !acc
+    }
+    // Add 1 to the LSB of an MSB-first 63-bit vector (propagate towards MSB).
+    fn add_one_to_msb_vec_lsb(q_msb: &mut [FheBool], carry_in: &FheBool) {
+        // LSB is index 62 in MSB-first
+        let mut c = carry_in.clone();
+        for idx in (0..63).rev() {
+            let s = &q_msb[idx] ^ &c;
+            c = &q_msb[idx] & &c;
+            q_msb[idx] = s;
+            // stop early if carry becomes 0 would save gates, but we keep constant-time
+        }
+        // final carry dropped (fixed width)
+    }
+    // ----------------------------------------------------------------------------
 
-    // Build the dividend bit-stream: A (63 bits, MSB->LSB) followed by 55 zeros.
-    let a_msb = &f1.mantisse;
-    let b_msb = &f2.mantisse;
-    let mut stream_msb: Vec<FheBool> = a_msb.iter().cloned().collect();
-    stream_msb.extend((0..55).map(|_| zero(pks))); // scale by 2^55
+    // Scale: we want floor((A << 55) / B), so we feed 63+55 bits of A followed by 55 zeros.
+    let a_stream_msb: Vec<FheBool> = {
+        let mut v = f1.mantisse.iter().cloned().collect::<Vec<_>>(); // 63 MSB→LSB
+        v.extend((0..55).map(|_| z(pks))); // append 55 zeros
+        v
+    };
 
-    // Work with divisor in little-endian; remainder has same width as divisor (63 bits is enough).
-    let b_le = to_le(b_msb);
-    let mut remainder = vec![zero(pks); 63];
+    // Divisor in little-endian, remainder in LE (width 63 is enough).
+    let b_le = msb_to_le(&f2.mantisse);
+    let mut rem_le = vec![z(pks); 63];
 
-    // Quotient we want is 63 bits in MSB-first (Q8.55)
-    let mut q_msb = vec![zero(pks); 63];
+    // Quotient we build MSB-first (matches your mantisse layout).
+    let mut q_msb = vec![z(pks); 63];
 
     // Divide-by-zero mask
-    let div_is_zero = is_zero(&b_le, pks);
+    let div_by_zero = is_zero(&b_le, pks);
 
-    // Main restoring division: process 63+55 = 118 steps (MSB-first stream)
+    // Main restoring long division (118 steps)
     for t in 0..(63 + 55) {
-        // Bring next bit (MSB-first stream), inject into remainder LSB after left shift
-        let in_bit = &stream_msb[t];
-        shl1_inject(&mut remainder, in_bit);
+        // rem = (rem << 1) | next_bit
+        let next_bit = &a_stream_msb[t]; // MSB-first stream
+        shl1_inject(&mut rem_le, next_bit);
 
-        // If remainder >= divisor, remainder -= divisor and qbit = 1, else qbit = 0
-        let ge = ge_le(&remainder, &b_le, pks);
-        let (tmp, _bo) = sub_le_same_len(&remainder, &b_le, pks);
-        // remainder = ge ? tmp : remainder   (branchless mux per bit)
-        for i in 0..remainder.len() {
-            // remainder[i] = ge ? tmp[i] : remainder[i]
-            let sel = &ge;
-            remainder[i] = &remainder[i] ^ &((&remainder[i] ^ &tmp[i]) & sel);
+        // trial subtract
+        let (diff, _bo) = sub_le(&rem_le, &b_le, pks);
+        let ge = ge_le(&rem_le, &b_le, pks); // ge == 1 → we keep diff
+
+        // rem = ge ? diff : rem
+        for i in 0..rem_le.len() {
+            rem_le[i] = mux(&rem_le[i], &diff[i], &ge);
         }
 
-        // Keep only the last 63 quotient bits (those after we've consumed 55 "fractional" zeros).
+        // After consuming the 55 fractional zero-bits, the produced ge are the 63 quotient bits MSB→LSB
         if t >= 55 {
-            let msb_index = t - 55; // 0..62 increasing — MSB-first position in output
-            // qbit = ge
-            q_msb[msb_index] = ge.clone();
+            let msb_index = t - 55; // 0..62
+            q_msb[msb_index] = ge;
         }
     }
 
-    let q_msb_dec1 = q_msb.iter().map(|b| b.decrypt(cks)).collect::<Vec<_>>();
-    println!("Quotient bits before rounding: {:?}", q_msb_dec1);
-
-    // Optional: round-to-nearest (half up). If 2*remainder >= divisor, add 1 to LSB of quotient.
-    let enable_rounding = true; // set false if you want pure truncation
+    // Optional round-to-nearest: if (2*rem) >= divisor then add 1 to LSB of q.
+    let enable_rounding = true;
     if enable_rounding {
-        // Compare (remainder << 1) >= divisor
-        let mut rem2 = vec![zero(pks); 63];
-        // rem2 = remainder << 1 (little-endian)
-        for i in (1..63).rev() { rem2[i] = remainder[i-1].clone(); }
-        rem2[0] = zero(pks);
-        let ge2 = ge_le(&rem2, &b_le, pks);
-        if let Some(_last) = q_msb.last_mut() {
-            // Add to LSB in MSB-first array → that's index 62 in MSB-first (LSB)
-            // We'll convert a 63-msb vector to LE view on-the-fly for a 1-bit add.
-            let mut q_le: Vec<FheBool> = (0..63).map(|i| q_msb[62 - i].clone()).collect();
-            // q_le += ge2 (at bit 0)
-            let mut c = ge2;
-            for i in 0..63 {
-                let s = &q_le[i] ^ &c;
-                c = &q_le[i] & &c;
-                q_le[i] = s;
-            }
-            // back to MSB-first
-            for i in 0..63 {
-                q_msb[62 - i] = q_le[i].clone();
-            }
-        }
+        // rem2 = rem << 1 (LE)
+        let mut rem2 = vec![z(pks); 63];
+        for i in (1..63).rev() { rem2[i] = rem_le[i - 1].clone(); }
+        rem2[0] = z(pks);
+        let round_up = ge_le(&rem2, &b_le, pks);
+        add_one_to_msb_vec_lsb(&mut q_msb, &round_up);
     }
 
-    let q_msb_dec2 = q_msb.iter().map(|b| b.decrypt(cks)).collect::<Vec<_>>();
-    println!("Quotient bits after rounding: {:?}", q_msb_dec2);
-
-    // Divide-by-zero → force output to 0 (you can change to saturation if desired)
-    // q_msb = div_is_zero ? 0 : q_msb
-    let mut q_msb_final = vec![zero(pks); 63];
+    // Zero result if divide-by-zero
+    let not_div0 = div_by_zero.clone() ^ &o(pks);
     for i in 0..63 {
-        // q = (!div_is_zero) & q_msb[i]
-        // Implement as: q ^ ((q ^ 0) & div_is_zero) = q & !div_is_zero
-        let not_div0 = not(&div_is_zero, pks);
-        q_msb_final[i] = &q_msb[i] & &not_div0;
+        q_msb[i] = &q_msb[i] & &not_div0;
     }
 
-    let q_msb_dec3 = q_msb_final.iter().map(|b| b.decrypt(cks)).collect::<Vec<_>>();
-    println!("Final Quotient bits after div-by-zero handling: {:?}", q_msb_dec3);
-
-    let mantisse = from_le_63(&(0..63).map(|i| q_msb_final[62 - i].clone()).collect::<Vec<_>>(), pks);
-
-    // Sign = s1 XOR s2; if divisor is zero, force sign = 0 to match zero output
-    let raw_sign = f1.signe.clone() ^ f2.signe.clone();
-    let sign = (&raw_sign) & &not(&div_is_zero, pks);
+    // Build output
+    let mut mantisse: [FheBool; 63] = array_init::array_init(|_| z(pks));
+    for i in 0..63 {
+        mantisse[i] = q_msb[i].clone(); // already MSB-first
+    }
+    let sign = (&f1.signe ^ &f2.signe) & &not_div0;
 
     FheFloat { signe: sign, mantisse }
 }
